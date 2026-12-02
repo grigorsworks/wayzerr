@@ -6,16 +6,50 @@ const { WebContentsView, session } = require('electron');
 const HOME = 'https://duckduckgo.com/';
 const MAX_TEXT = 12000;
 
-const SNAPSHOT_JS = `(() => {
+// Pages built from web components (e.g. Wallapop's walla-button) keep their buttons inside shadow roots, and some
+// put forms in iframes. These helpers look everywhere: the page, every open shadow root and every same-origin iframe
+// (ox/oy = where that iframe sits on the screen, so clicks land in the right place).
+const DEEP_JS = `
+window.__wzRoots = function () {
+  const out = [{ root: document, ox: 0, oy: 0 }];
+  for (let i = 0; i < out.length && out.length < 400; i++) {
+    const R = out[i];
+    let els; try { els = R.root.querySelectorAll('*'); } catch (e) { continue; }
+    for (const el of els) {
+      if (el.shadowRoot) out.push({ root: el.shadowRoot, ox: R.ox, oy: R.oy, host: el });
+      if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+        let d = null; try { d = el.contentDocument; } catch (e) {}
+        if (d && d.documentElement) { const r = el.getBoundingClientRect(); if (r.width > 1 && r.height > 1) out.push({ root: d, ox: R.ox + r.left + el.clientLeft, oy: R.oy + r.top + el.clientTop, frame: el }); }
+      }
+    }
+  }
+  return out;
+};
+window.__wzAll = function (sel, roots) { const out = []; for (const R of roots || window.__wzRoots()) { let l; try { l = R.root.querySelectorAll(sel); } catch (e) { continue; } for (const el of l) out.push({ el, ox: R.ox, oy: R.oy }); } return out; };
+window.__wzPid = function (id) { return window.__wzAll('[data-pid="' + id + '"]')[0] || null; };
+window.__wzActive = function () {
+  let a = document.activeElement;
+  for (let i = 0; i < 20 && a; i++) {
+    if (a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    else if (a.tagName === 'IFRAME' || a.tagName === 'FRAME') { let d = null; try { d = a.contentDocument; } catch (e) {} if (d && d.activeElement && d.activeElement !== d.body) a = d.activeElement; else break; }
+    else break;
+  }
+  return a;
+};
+window.__wzStyle = function (el) { return ((el.ownerDocument && el.ownerDocument.defaultView) || window).getComputedStyle(el); };
+`;
+
+const SNAPSHOT_JS = DEEP_JS + `(() => {
   const VIEW = !!window.__nxViewOnly; window.__nxViewOnly = false;
-  document.querySelectorAll('[data-pid]').forEach((e) => e.removeAttribute('data-pid'));
+  const ROOTS = window.__wzRoots();
+  window.__wzAll('[data-pid]', ROOTS).forEach((h) => h.el.removeAttribute('data-pid'));
   const sel = 'a[href],button,input:not([type=hidden]),textarea,select,[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[contenteditable=true],summary';
   const out = [];
   let n = 0;
-  for (const el of document.querySelectorAll(sel)) {
+  for (const { el, ox, oy } of window.__wzAll(sel, ROOTS)) {
     if (out.length >= 150) break;
-    const r = el.getBoundingClientRect();
-    const st = getComputedStyle(el);
+    const r0 = el.getBoundingClientRect(), r = { top: r0.top + oy, bottom: r0.bottom + oy, left: r0.left + ox, right: r0.right + ox, width: r0.width, height: r0.height };
+    const st = window.__wzStyle(el);
     if (r.width < 2 || r.height < 2 || st.visibility === 'hidden' || st.display === 'none') continue;
     if (VIEW && (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth)) continue;
     const id = ++n;
@@ -33,44 +67,68 @@ const SNAPSHOT_JS = `(() => {
     if (tag === 'input') extra = ' type=' + (el.type || 'text');
     out.push('[' + id + '] ' + tag + extra + ' "' + label + '"');
   }
-  const text = VIEW ? '' : (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').replace(/[ \\t]{2,}/g, ' ');
+  // innerText skips shadow roots and iframes: add their words after the page's own text.
+  let raw = VIEW ? '' : (document.body ? document.body.innerText : '');
+  if (!VIEW) {
+    const seen = new Set();
+    for (const R of ROOTS.slice(1)) {
+      let t = '';
+      if (R.frame) t = R.root.body ? R.root.body.innerText : '';
+      else {
+        const hr = R.host.getBoundingClientRect(), hs = window.__wzStyle(R.host);
+        if (hs.visibility === 'hidden' || hs.display === 'none') continue;
+        if ((hr.width < 1 || hr.height < 1) && ![...R.root.children].some((c) => { const q = c.getBoundingClientRect(); return q.width >= 1 && q.height >= 1; })) continue; // a hidden widget (its box may be 0x0 while a fixed child shows)
+        t = [...R.root.children].filter((c) => !/^(STYLE|SCRIPT|LINK|TEMPLATE)$/.test(c.tagName)).map((c) => c.innerText || '').join('\\n');
+      }
+      t = String(t || '').trim();
+      if (!t || seen.has(t)) continue;
+      seen.add(t); raw += '\\n' + t;
+      if (raw.length > 400000) break;
+    }
+  }
+  const text = raw.replace(/\\n{3,}/g, '\\n\\n').replace(/[ \\t]{2,}/g, ' ');
   const canvas = [...document.querySelectorAll('canvas,svg')].reduce((a, c) => { const q = c.getBoundingClientRect(); if (q.width < 200 || q.height < 150) return a; return a + Math.max(0, Math.min(q.right, innerWidth) - Math.max(q.left, 0)) * Math.max(0, Math.min(q.bottom, innerHeight) - Math.max(q.top, 0)); }, 0) / (innerWidth * innerHeight);
   return { title: document.title, url: location.href, text, elements: out.join('\\n'), canvas };
 })()`;
 
 // Finds text on the page like a person would (buttons, menus, words inside documents and slides, field contents).
-const FIND_JS = (q, nth) => `(() => {
+const FIND_JS = (q, nth) => DEEP_JS + `(() => {
   const Q0 = ${JSON.stringify(String(q || ''))};
   const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const Q = norm(Q0); if (!Q) return null;
-  const vis = (el) => { if (!el || !el.getBoundingClientRect) return false; const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false; const st = getComputedStyle(el); return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0'; };
+  const vis = (el) => { if (!el || !el.getBoundingClientRect) return false; const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false; const st = window.__wzStyle(el); return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0'; };
   const inView = (r) => r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+  const ROOTS = window.__wzRoots();
   const hits = [];
-  for (const el of document.querySelectorAll('input:not([type=hidden]):not([type=password]),textarea')) {
+  for (const { el, ox, oy } of window.__wzAll('input:not([type=hidden]):not([type=password]),textarea', ROOTS)) {
     if (!vis(el)) continue; const v = String(el.value || ''); const i = v.toLowerCase().indexOf(Q0.toLowerCase());
-    if (i >= 0) hits.push({ kind: 'input', el, start: i, end: i + Q0.length, exact: norm(v) === Q });
+    if (i >= 0) hits.push({ kind: 'input', el, ox, oy, start: i, end: i + Q0.length, exact: norm(v) === Q });
   }
-  const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  for (let t = w.nextNode(); t; t = w.nextNode()) {
-    const v = t.textContent; if (!v || v.length > 200000) continue;
-    const i = v.toLowerCase().indexOf(Q0.toLowerCase()); if (i < 0) continue;
-    const p = t.parentElement; if (!vis(p) || p.closest('script,style,noscript')) continue;
-    hits.push({ kind: 'text', node: t, el: p, start: i, end: i + Q0.length, exact: norm(v) === Q });
+  for (const R of ROOTS) {
+    const top = R.root.body || (R.root.host ? R.root : null); if (!top) continue;
+    const w = (R.root.ownerDocument || R.root).createTreeWalker(top, NodeFilter.SHOW_TEXT);
+    for (let t = w.nextNode(); t; t = w.nextNode()) {
+      const v = t.textContent; if (!v || v.length > 200000) continue;
+      const i = v.toLowerCase().indexOf(Q0.toLowerCase()); if (i < 0) continue;
+      const p = t.parentElement; if (!vis(p) || p.closest('script,style,noscript')) continue;
+      hits.push({ kind: 'text', node: t, el: p, ox: R.ox, oy: R.oy, start: i, end: i + Q0.length, exact: norm(v) === Q });
+    }
   }
-  if (!hits.length) for (const el of document.querySelectorAll('[aria-label],[title],[placeholder],[data-tooltip],img[alt]')) {
+  if (!hits.length) for (const { el, ox, oy } of window.__wzAll('[aria-label],[title],[placeholder],[data-tooltip],img[alt]', ROOTS)) {
     const v = el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('data-tooltip') || el.getAttribute('alt') || '';
-    if (vis(el) && norm(v).includes(Q)) hits.push({ kind: 'el', el, exact: norm(v) === Q });
+    if (vis(el) && norm(v).includes(Q)) hits.push({ kind: 'el', el, ox, oy, exact: norm(v) === Q });
   }
-  if (!hits.length) { let best = null; for (const el of document.querySelectorAll('body *')) { if (!vis(el)) continue; const it = norm(el.innerText || el.textContent || ''); if (it.includes(Q) && (!best || (el.textContent || '').length < (best.textContent || '').length)) best = el; } if (best) hits.push({ kind: 'el', el: best, exact: false }); }
+  if (!hits.length) { let best = null; for (const h of window.__wzAll('body *', ROOTS)) { const el = h.el; if (!vis(el)) continue; const it = norm(el.innerText || el.textContent || ''); if (it.includes(Q) && (!best || (el.textContent || '').length < (best.el.textContent || '').length)) best = h; } if (best) hits.push({ kind: 'el', el: best.el, ox: best.ox, oy: best.oy, exact: false }); }
   if (!hits.length) return null;
-  const rectOf = (h) => { if (h.kind === 'text') { const r = document.createRange(); r.setStart(h.node, h.start); r.setEnd(h.node, h.end); return r.getBoundingClientRect(); } return h.el.getBoundingClientRect(); };
+  const shift = (r, h) => ({ left: r.left + (h.ox || 0), right: r.right + (h.ox || 0), top: r.top + (h.oy || 0), bottom: r.bottom + (h.oy || 0), width: r.width, height: r.height });
+  const rectOf = (h) => { if (h.kind === 'text') { const r = (h.node.ownerDocument || document).createRange(); r.setStart(h.node, h.start); r.setEnd(h.node, h.end); return shift(r.getBoundingClientRect(), h); } return shift(h.el.getBoundingClientRect(), h); };
   hits.sort((a, b) => (b.exact - a.exact) || (inView(rectOf(b)) - inView(rectOf(a))));
   const h = hits[Math.min(hits.length - 1, Math.max(0, ${Number(nth) || 1} - 1))];
   let r = rectOf(h);
   if (!inView(r)) { (h.el || h.node.parentElement).scrollIntoView({ block: 'center', inline: 'center' }); r = rectOf(h); }
   window.__nxHit = h;
   let a = null, b = null;
-  if (h.kind === 'text') { const rg = document.createRange(); rg.setStart(h.node, h.start); rg.setEnd(h.node, h.end); const rs = rg.getClientRects(); const f = rs[0] || r, l = rs[rs.length - 1] || r; a = { x: Math.round(f.left + 1), y: Math.round(f.top + f.height / 2) }; b = { x: Math.round(l.right - 1), y: Math.round(l.top + l.height / 2) }; }
+  if (h.kind === 'text') { const rg = (h.node.ownerDocument || document).createRange(); rg.setStart(h.node, h.start); rg.setEnd(h.node, h.end); const rs = [...rg.getClientRects()].map((q) => shift(q, h)); const f = rs[0] || r, l = rs[rs.length - 1] || r; a = { x: Math.round(f.left + 1), y: Math.round(f.top + f.height / 2) }; b = { x: Math.round(l.right - 1), y: Math.round(l.top + l.height / 2) }; }
   const editable = h.kind === 'input' || !!(h.el && h.el.closest('[contenteditable=""],[contenteditable=true]'));
   return { kind: h.kind, editable, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), a, b, count: hits.length, tag: (h.el || {}).tagName };
 })()`;
@@ -381,12 +439,13 @@ class BotBrowser {
 
   async elementPoint(id) {
     const wc = this.view.webContents;
-    const p = await wc.executeJavaScript(`(() => {
-      const el = document.querySelector('[data-pid="${Number(id)}"]');
-      if (!el) return null;
-      el.scrollIntoView({ block: 'center', inline: 'center' });
-      const r = el.getBoundingClientRect();
-      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    const p = await wc.executeJavaScript(DEEP_JS + `(() => {
+      const h = window.__wzPid(${Number(id)});
+      if (!h) return null;
+      h.el.scrollIntoView({ block: 'center', inline: 'center' });
+      const again = window.__wzPid(${Number(id)}) || h; // an iframe may have moved while scrolling
+      const r = h.el.getBoundingClientRect();
+      return { x: Math.round(r.left + again.ox + r.width / 2), y: Math.round(r.top + again.oy + r.height / 2) };
     })()`, true);
     if (!p) throw new Error(`Element [${id}] not found. Call browser_read again to get fresh ids.`);
     await sleep(150);
@@ -408,8 +467,8 @@ class BotBrowser {
   // What kind of field is this? (used to stop bots typing passwords themselves)
   async fieldInfo(id) {
     try {
-      const pick = id == null ? 'document.activeElement' : `document.querySelector('[data-pid="${Number(id)}"]')`;
-      return await this.view.webContents.executeJavaScript(`(() => { const el = ${pick}; if (!el) return null; return { tag: el.tagName.toLowerCase(), type: (el.type || '').toLowerCase(), name: (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('autocomplete') || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.placeholder || '') }; })()`, true);
+      const pick = id == null ? 'window.__wzActive()' : `(window.__wzPid(${Number(id)}) || {}).el`;
+      return await this.view.webContents.executeJavaScript(DEEP_JS + `(() => { const el = ${pick}; if (!el) return null; return { tag: el.tagName.toLowerCase(), type: (el.type || '').toLowerCase(), name: (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('autocomplete') || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.placeholder || '') }; })()`, true);
     } catch (_) { return null; }
   }
 
@@ -439,8 +498,8 @@ class BotBrowser {
     const wc = this.view.webContents;
     if (id != null) {
       await this.click(id);
-      if (!keep) await wc.executeJavaScript(`(() => {
-        const el = document.querySelector('[data-pid="${Number(id)}"]');
+      if (!keep) await wc.executeJavaScript(DEEP_JS + `(() => {
+        const el = (window.__wzPid(${Number(id)}) || {}).el;
         if (!el) return;
         el.focus();
         if (el.select) el.select(); else document.execCommand('selectAll');
@@ -685,12 +744,11 @@ class BotBrowser {
 
   // Never type secrets: not into password or card fields, and not into the email/username box of a sign-in form.
   async guardTyping() {
-    const bad = await this.view.webContents.executeJavaScript(`(() => {
-      const el = document.activeElement; if (!el) return '';
+    const bad = await this.view.webContents.executeJavaScript(DEEP_JS + `(() => {
+      const el = window.__wzActive(); if (!el) return '';
       const t = (el.type || '').toLowerCase(), meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('autocomplete') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
       if (t === 'password') return 'password';
       if (/cc-|card|cvc|cvv|security.?code/.test(meta)) return 'card';
-      if (/^(email|text|tel)$/.test(t) && /email|user|login|identifier/.test(meta) && document.querySelector('input[type=password]')) return 'login';
       return '';
     })()`, true).catch(() => '');
     if (bad) throw new Error(bad === 'card' ? 'Blocked: never type card details yourself. Use cards_list and cards_fill.' : 'Blocked: never type passwords or login details yourself. Use logins_list → logins_fill, or logins_request.');

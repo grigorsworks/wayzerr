@@ -41,6 +41,21 @@ const VAULT_TOOLS = [
     },
   },
   {
+    name: 'logins_create',
+    description: 'Signing up on a site: fill the other fields (name, username, email) yourself, then call this. It makes a new strong password, saves the new login in the user\'s Passwords folder and types the password into the page. You never see the password. The user approves it first.',
+    parameters: {
+      type: 'object',
+      properties: {
+        site: { type: 'string', description: 'the site, e.g. demo.realworld.show' },
+        username: { type: 'string', description: 'the username you chose on the sign-up form (or the email if the site has no username)' },
+        email: { type: 'string', description: 'the email address used on the form, if any' },
+        note: { type: 'string', description: 'short note to save with the login, e.g. "made by Wallapop bot for the shop"' },
+        field_ids: { type: 'array', items: { type: 'integer' }, description: 'element ids of the password field(s) from browser_read; leave out to fill every password field on the page (also "repeat password")' },
+      },
+      required: ['site', 'username'],
+    },
+  },
+  {
     name: 'logins_type',
     description: 'On your computer: sign in with a saved login by typing the username or the password into the field that has the cursor (click the field first). You never see the password. Two-step logins: username first, then the password on the next page. submit=true presses Enter afterwards.',
     parameters: { type: 'object', properties: { login_id: { type: 'string', description: 'id from logins_list' }, field: { type: 'string', enum: ['username', 'password', 'both'], description: 'what to type; both = username, Tab, password' }, submit: { type: 'boolean' } }, required: ['login_id', 'field'] },
@@ -77,6 +92,16 @@ const brandOf = (n) => /^4/.test(n) ? 'Visa' : /^(5[1-5]|2[2-7])/.test(n) ? 'Mas
 const luhn = (n) => { let sum = 0, alt = false; for (let i = n.length - 1; i >= 0; i--) { let d = +n[i]; if (alt) { d *= 2; if (d > 9) d -= 9; } sum += d; alt = !alt; } return sum % 10 === 0; };
 
 class Vault {
+  // A strong new password: 24 characters with lower and upper case letters, digits and symbols.
+  static newPassword(len = 24) {
+    const sets = ['abcdefghijkmnopqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789', '!@#$%*-_=+?'];
+    const all = sets.join('');
+    const pick = (s) => s[crypto.randomInt(s.length)];
+    const out = sets.map(pick); // one of each kind…
+    while (out.length < len) out.push(pick(all)); // …and the rest from all of them
+    for (let i = out.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [out[i], out[j]] = [out[j], out[i]]; }
+    return out.join('');
+  }
   constructor(store, enc, dec) {
     this.store = store;
     this.enc = enc;
@@ -153,6 +178,25 @@ class Vault {
     return it ? this.dec(it.password) || '' : '';
   }
 
+  // Is this text a saved secret? (a saved password, or a saved card number / security code) — bots may type
+  // usernames and emails themselves, but never these.
+  isSecret(text) {
+    const t = String(text || '');
+    if (!t.trim()) return false;
+    for (const it of [...this.items, ...this.temp.values()]) {
+      const pw = this.dec(it.password);
+      if (pw && (t === pw || t.trim() === pw.trim() || (pw.length >= 6 && t.includes(pw)))) return true;
+    }
+    const digits = t.replace(/\D/g, '');
+    for (const c of this.cards) {
+      const n = this.dec(c.number) || '';
+      if (n.length >= 12 && digits.includes(n)) return true;
+      const cvc = this.dec(c.cvc) || '';
+      if (cvc.length >= 3 && t.trim() === cvc) return true;
+    }
+    return false;
+  }
+
   // Remove any saved password (plain or URL-encoded) from text going to the AI.
   redact(text) {
     let out = String(text);
@@ -203,6 +247,23 @@ class Vault {
         done.push('password');
       }
       return `Filled ${done.join(' and ')} for "${it.name}"${args.submit ? ' and submitted' : ''}. Now browser_read to see the result.`;
+    }
+    if (tool === 'logins_create') {
+      browser.need();
+      const site = String(args.site || '').trim().slice(0, 120), username = String(args.username || args.email || '').trim().slice(0, 200);
+      if (!site || !username) throw new Error('Give the site and the username (or email) used on the sign-up form.');
+      let ids = (Array.isArray(args.field_ids) ? args.field_ids : args.field_ids != null ? [args.field_ids] : []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+      if (!ids.length) { // every password field on the page ("password" and "repeat password")
+        const s = await browser.snapshot();
+        ids = [...String(s.elements || '').matchAll(/^\[(\d+)\] input type=password/gm)].map((m) => Number(m[1]));
+      }
+      if (!ids.length) throw new Error('No password field on this page. Call browser_read, then logins_create with field_ids.');
+      const pw = Vault.newPassword();
+      const email = String(args.email || '').trim();
+      const notes = [email && email !== username ? 'email: ' + email : '', String(args.note || '').trim(), 'made by a bot when signing up'].filter(Boolean).join(' · ').slice(0, 300);
+      const id = this.save({ name: site, site, username, notes, password: pw }); // saved first, so the password is never lost
+      for (const f of ids) await browser.type(f, pw, false);
+      return `Saved a new login for ${site} (${username}) and filled the password${ids.length > 1 ? ` into ${ids.length} fields` : ''}. Login id ${id} (for logins_fill later). Fill the username/email fields with browser_type if they are still empty, then submit the form and browser_read.`;
     }
     if (tool === 'logins_type') {
       const it = this.find(args.login_id);

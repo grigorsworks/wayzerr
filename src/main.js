@@ -309,6 +309,8 @@ app.whenReady().then(async () => {
   } catch (_) {} }, 1800);
   if (store.restored || store.unreadable) setTimeout(() => { try { dialog.showMessageBox({ type: store.unreadable ? 'warning' : 'info', message: store.unreadable ? 'Wayzerr could not open your saved data' : 'Wayzerr restored your bots and chats', detail: store.unreadable ? 'Your data file is still on this computer and was not changed. Wayzerr will not save until it can read it. Quit, then open Wayzerr again; if this stays, contact info@wayzerr.com and do not delete the folder.' : 'Your saved data could not be read, so Wayzerr opened the last good copy (' + (store.restoredFrom || 'backup') + '). The original file was kept next to it.' }); } catch (_) {} }, 1500);
   try { migrateSecrets(); } catch (_) {}
+  // 1.3.61: bots think on High unless the user picked another level (Default gave lazy, shallow answers).
+  try { const st = store.data.settings; if (!st.effortHighV1) { if (!st.defaultEffort || st.defaultEffort === 'default') st.defaultEffort = 'high'; st.effortHighV1 = true; store.save(); } } catch (_) {}
   vault = new Vault(store, enc, dec);
   migrate();
   try { recoverOldData(); } catch (e) { console.error('recover failed', e && e.message); }

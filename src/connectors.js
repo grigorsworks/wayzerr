@@ -407,7 +407,7 @@ function collectTools(store, mcp, ctx) {
     if (!cfg?.enabled && key !== 'team') continue; // making bots and messaging them is always on
     if (key === 'files' && !cfg.folder) continue;
     for (const t of meta.tools) {
-      if (key === 'logins' && /^(logins|cards)_fill$/.test(t.name) && !store.data.connectors.browser?.enabled) continue; // typing into the browser needs the browser
+      if (key === 'logins' && /^((logins|cards)_fill|logins_create)$/.test(t.name) && !store.data.connectors.browser?.enabled) continue; // typing into the browser needs the browser
       if (key === 'logins' && /^(logins|cards)_type$/.test(t.name) && !ctx?.desktop) continue; // typing into the computer needs a computer
       list.push({
         def: { type: 'function', function: t },
