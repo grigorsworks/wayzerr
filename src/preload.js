@@ -55,6 +55,7 @@ contextBridge.exposeInMainWorld('wayzerr', {
   cardDelete: (id) => invoke('card-delete', id),
   notifySave: (d) => invoke('notify-save', d),
   notifyTest: (id) => invoke('notify-test', id),
+  checkinNow: (id) => invoke('checkin-now', id),
   botPics: (m) => invoke('bot-pics', m),
   markSeen: (id) => invoke('mark-seen', id),
   voiceAvailable: () => invoke('voice-available'),

@@ -1,4 +1,9 @@
 {
+  "1.3.62": [
+    "Bots can text you first, like WhatsApp: a bot you've talked to lately may message you on its own when it has something worth saying (how something went, a reminder, news you'd care about). Reminders and scheduled tasks now arrive as a message from the bot. Turn it on or off in Settings → Notifications.",
+    "Answering a bot's question or a permission prompt late no longer gets lost: the bot waits, and an answer given after it stopped still reaches it.",
+    "Bots that make a web page, app or document save it in your Wayzerr Files folder and tell you exactly where it is, try another way when a step fails, and no longer post their internal steps as chat messages."
+  ],
   "1.3.61": [
     "Bots are much smarter at doing things on websites: they think on High by default, have shorter, clearer instructions, and open sites, click and sign in on their own instead of saying they couldn't.",
     "Bots see and click buttons that some sites (like Wallapop) hide inside their page parts, so sign-in and sell buttons work.",

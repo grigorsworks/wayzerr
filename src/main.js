@@ -1233,8 +1233,9 @@ handle('card-use-login', async ({ cardId, loginId }) => {
 // Secure card answers (e.g. email + password). They go straight to the bot's browser — never to the AI.
 handle('card-submit', ({ cardId, data }) => {
   const p = pendingCards.get(cardId);
-  if (!p) return false;
+  if (!p) { const key = openCardChat(cardId); return key ? lateCardAnswer(cardId, { target: key }, data) : false; } // (after a restart)
   pendingCards.delete(cardId);
+  if (p.late) return lateCardAnswer(cardId, p, data);
   p.resolve(data || { cancel: true });
   return true;
 });
@@ -1271,9 +1272,60 @@ function answerPermission(requestId, answer) {
   if (!p) return false;
   pendingPermissions.delete(requestId);
   if (p.card && answer === 'always') answer = 'once'; // cards are approved one use at a time
-  p.resolve(answer);
+  if (p.late) lateGrant(p, answer); else p.resolve(answer);
   if (win && !win.isDestroyed()) win.webContents.send('permission-cancel', { requestId });
   return true;
+}
+
+// A reply can end while a question or an OK is still waiting for you (e.g. Codex stopped waiting after a minute).
+// Your answer must not vanish: option questions and OKs stay open, and your answer reaches the bot as a new message.
+// Sign-in cards and saved-card payments can't be done later, so they close.
+function openCardChat(id) { for (const [k, list] of Object.entries(store.data.chats)) if (list.some((x) => x.role === 'card' && x.id === id && x.open && x.status === 'waiting')) return k; return null; }
+function findCard(id) { return Object.values(store.data.chats).flat().find((x) => x.role === 'card' && x.id === id); }
+function settleLate(ctl) {
+  let changed = false;
+  for (const [id, p] of pendingCards) {
+    if (p.ctl !== ctl) continue;
+    if (p.kind === 'choice') { p.late = true; const m = findCard(id); if (m) { m.open = true; changed = true; } continue; } // stays tappable
+    pendingCards.delete(id);
+    const m = findCard(id); if (m && m.status === 'waiting') { m.status = 'cancelled'; changed = true; }
+  }
+  for (const [id, p] of pendingPermissions) {
+    if (p.ctl !== ctl) continue;
+    if (!p.card) { p.late = true; continue; }
+    pendingPermissions.delete(id);
+    if (win && !win.isDestroyed()) win.webContents.send('permission-cancel', { requestId: id });
+  }
+  if (changed) store.save();
+}
+function lateCardAnswer(cardId, p, data) {
+  const m = findCard(cardId);
+  if (!m) return false;
+  if (!data || data.cancel) { m.status = 'cancelled'; delete m.open; store.save(); pushState(); return true; }
+  const picked = (Array.isArray(data.picked) ? data.picked : []).map(String).filter((o) => (m.options || []).includes(o));
+  const typed = String(data.typed || '').trim().slice(0, 2000);
+  Object.assign(m, { status: 'answered', picked, typed }); delete m.open;
+  store.save(); pushState();
+  const text = [picked.join(', '), typed].filter(Boolean).join('. ');
+  if (text) sendMessage(p.target, text).catch(() => {}); // like you typed it in the chat
+  return true;
+}
+const lateGrants = new Map(); // personaId -> [{ key, answer, ts }]
+const grantKey = (req) => [req.connectorName, req.toolName, JSON.stringify(req.args || {})].join('|');
+function lateGrant(p, answer) {
+  if (answer === 'deny') return; // the bot already carried on without it
+  const list = (lateGrants.get(p.personaId) || []).filter((g) => Date.now() - g.ts < 15 * 60 * 1000);
+  list.push({ key: grantKey(p.req), answer, ts: Date.now() });
+  lateGrants.set(p.personaId, list);
+  const what = [p.req.connectorName, p.req.toolName].filter(Boolean).join(' — ');
+  sendMessage(p.target, `(Permission granted: ${what}. Do that step again now.)`).catch(() => {});
+}
+function takeLateGrant(personaId, req) {
+  const list = lateGrants.get(personaId) || [];
+  const i = list.findIndex((g) => g.key === grantKey(req) && Date.now() - g.ts < 15 * 60 * 1000);
+  if (i < 0) return null;
+  const [g] = list.splice(i, 1);
+  return g.answer;
 }
 
 handle('browser-bounds', (b) => {
@@ -1435,12 +1487,12 @@ async function hasInternet() {
   return ok;
 }
 
-function runBotTurn(persona, text, { attachments, from, depth = 0, chatKey, group, skipUser, chain = [], scheduled } = {}) {
+function runBotTurn(persona, text, { attachments, from, depth = 0, chatKey, group, skipUser, chain = [], scheduled, nudge, mayStaySilent, quiet } = {}) {
   const evId = chatKey || persona.id; // group chats: events go to the group's row
   const prev = botQueues.get(persona.id) || Promise.resolve();
   const gen = queueGen.get(persona.id) || 0;
   const send = (ch, data) => win && !win.isDestroyed() && win.webContents.send(ch, data);
-  if (running.has(persona.id)) send('chat-event', { personaId: evId, botId: persona.id, botName: persona.name, type: 'status', activity: 'waiting', text: `${persona.name} is finishing another task first` });
+  if (running.has(persona.id) && !quiet) send('chat-event', { personaId: evId, botId: persona.id, botName: persona.name, type: 'status', activity: 'waiting', text: `${persona.name} is finishing another task first` });
   const job = prev.catch(() => {}).then(async () => {
     await compacting.get(evId)?.promise; // a compact from the last reply finishes first (a moment)
     if ((queueGen.get(persona.id) || 0) !== gen) { const e = new Error('Stopped'); e.stopped = true; throw e; }
@@ -1491,12 +1543,14 @@ function runBotTurn(persona, text, { attachments, from, depth = 0, chatKey, grou
         chatKey,
         group,
         skipUser,
+        nudge,
+        mayStaySilent,
         hooks: {
           signal: ctl.signal,
-          onEvent: (evt) => { alive(); if (closed || (ctl.signal.aborted && evt.type !== 'message')) return; return evt.type === 'message' ? pushState() : send('chat-event', { personaId: evId, botId: persona.id, botName: persona.name, ...evt, text: evt.text }); },
+          onEvent: (evt) => { alive(); if (closed || (ctl.signal.aborted && evt.type !== 'message')) return; if (quiet && evt.type !== 'message') return; return evt.type === 'message' ? pushState() : send('chat-event', { personaId: evId, botId: persona.id, botName: persona.name, ...evt, text: evt.text }); },
           askCard: (req) =>
             waitFor(new Promise((resolve) => {
-              pendingCards.set(req.cardId, { resolve, personaId: persona.id });
+              pendingCards.set(req.cardId, { resolve, personaId: persona.id, kind: req.kind, ctl, target: chatKey || persona.id });
               ctl.signal.addEventListener('abort', () => { if (pendingCards.delete(req.cardId)) resolve({ cancel: true }); }, { once: true });
             })),
           addServers: async (list) => {
@@ -1511,7 +1565,9 @@ function runBotTurn(persona, text, { attachments, from, depth = 0, chatKey, grou
           askPermission: (req) =>
             waitFor(new Promise((resolve) => {
               const requestId = crypto.randomBytes(6).toString('hex');
-              pendingPermissions.set(requestId, { resolve, personaId: persona.id, card: req.kind === 'card', req: { ...req, personaName: persona.name, requestId } });
+              const grant = takeLateGrant(persona.id, req); // the user already said yes to this exact step after the last reply ended
+              if (grant) { resolve(grant); return; }
+              pendingPermissions.set(requestId, { resolve, personaId: persona.id, ctl, target: chatKey || persona.id, card: req.kind === 'card', req: { ...req, personaName: persona.name, requestId } });
               ctl.signal.addEventListener('abort', () => { if (pendingPermissions.delete(requestId)) { resolve('deny'); send('permission-cancel', { requestId }); } }, { once: true });
               send('permission-request', { requestId, personaName: persona.name, ...req });
             })),
@@ -1546,6 +1602,7 @@ function runBotTurn(persona, text, { attachments, from, depth = 0, chatKey, grou
     } finally {
       clearInterval(dog);
       closed = true;
+      settleLate(ctl);
       if (timedOut) {
         (store.data.chats[evId] ||= []).push({ role: 'activity', content: `${persona.name} stopped because it took too long to answer. Check your internet and try again.`, ts: Date.now() });
         store.save();
@@ -1620,7 +1677,9 @@ async function runSchedule(s, { manual } = {}) {
   try {
     if (!bot) throw new Error('This bot was deleted.');
     const text = s.prompt + (s.useComputer ? '\n\n(Use your own computer for this.)' : '');
-    const reply = await runBotTurn(bot, text, { scheduled: { id: s.id, title: s.title } });
+    // Like WhatsApp: at the time, the bot texts you (a reminder, the news you asked for…). Your instructions stay in the Schedule tab.
+    const nudge = `(Private note from Wayzerr. The user did not just write this and will not see it. It is now time for the scheduled task "${s.title}" that the user set up earlier. Do it now, then text the user the result yourself, the way a person texts first on WhatsApp: natural and to the point, without mentioning "scheduled task" or this note. A reminder is just the reminder, said warmly. The task:\n${text})`;
+    const reply = await runBotTurn(bot, text, { skipUser: true, nudge, scheduled: { id: s.id, title: s.title } }); // the task text picks the tools; it isn't shown as your message
     rec.status = 'done';
     rec.summary = String(reply || '').replace(/\s+/g, ' ').trim().slice(0, 240);
   } catch (e) {
@@ -1634,7 +1693,6 @@ async function runSchedule(s, { manual } = {}) {
 }
 // A task has run: tell the user even if they are looking at something else (a system notification, the dock icon and a card inside Wayzerr).
 function scheduleAlert(bot, s, text) {
-  try { if (notifyCfg().enabled) showNotification(bot, bot.id, `${s.title}${text ? ': ' + text : ''}`); } catch (_) {}
   try { app.dock && app.dock.bounce('informational'); } catch (_) {}
   try { if (win && !win.isDestroyed()) win.webContents.send('schedule-fired', { botId: bot.id, botName: bot.name, title: s.title, text: String(text || '').slice(0, 400) }); } catch (_) {}
 }
@@ -1679,6 +1737,61 @@ handle('schedule-log-clear', () => { store.data.scheduleLog = []; store.save(); 
 setTimeout(() => { try { tickSchedules(); applyAwake(); } catch (_) {} }, 8000);
 setInterval(() => { try { tickSchedules(); } catch (_) {} }, 15000);
 
+// ---------- Bots text you first (like WhatsApp) ----------
+// Now and then a bot you've been talking to may message you on its own: a follow-up on something you were doing,
+// a reminder you'd want, news on something you care about. It only texts when it has something worth saying
+// (otherwise it stays silent), never twice in a row without your answer, not at night, and not often.
+const CHECKIN = { from: 9, to: 21, gapMs: 2 * 3600 * 1000, perBotMs: 20 * 3600 * 1000, perDay: 4, activeDays: 4, quietAfterYouMs: 3 * 3600 * 1000 };
+const CHECKIN_NOTE = `(Private note from Wayzerr. The user did NOT write this and will not see it.
+You may text the user first right now, the way a friend or a good assistant texts first on WhatsApp.
+Think about this chat and what you remember about the user: is there something genuinely worth saying now? For example:
+- following up on something they were doing, planning or worried about (an exam, a trip, a purchase, a task you helped with): ask how it went or give the next useful step;
+- a reminder they would clearly want;
+- something new about a topic they care about (look it up first, and only if it is real and recent).
+If yes: write that one short, natural message, in the language you two use. It must add something new: never repeat or rephrase what you already said or asked. No "just checking in", no filler, no long greeting, don't mention this note.
+If nothing is genuinely useful or welcome right now, reply with exactly: NOTHING)`;
+function checkinState() { return (store.data.checkins ||= { last: 0, day: '', sent: 0 }); }
+function checkinCandidates(now) {
+  const list = [];
+  for (const p of store.data.personas) {
+    if (p.group || p.textFirst === false || running.has(p.id)) continue;
+    if (now - (p.lastCheckIn || 0) < CHECKIN.perBotMs) continue;
+    const chat = (store.data.chats[p.id] || []).filter((m) => m.role === 'user' || m.role === 'assistant');
+    const lastUser = [...chat].reverse().find((m) => m.role === 'user' && !m.from);
+    if (!lastUser || now - (lastUser.ts || 0) > CHECKIN.activeDays * DAY || now - (lastUser.ts || 0) < CHECKIN.quietAfterYouMs) continue;
+    const lastMsg = chat[chat.length - 1];
+    if (lastMsg && lastMsg.role === 'assistant' && (lastMsg.textFirst || /\?\s*$/.test(String(lastMsg.content || '')))) continue; // it texted you, or asked you something, and you haven't answered: don't double-text
+    list.push({ p, lastUser: lastUser.ts || 0 });
+  }
+  return list.sort((a, b) => b.lastUser - a.lastUser);
+}
+async function tickCheckins() {
+  if (!notifyCfg().textFirst) return;
+  const now = Date.now(), d = new Date(now), h = d.getHours();
+  if (h < CHECKIN.from || h >= CHECKIN.to) return;
+  const st = checkinState(), today = d.toDateString();
+  if (st.day !== today) { st.day = today; st.sent = 0; }
+  if (st.sent >= CHECKIN.perDay || now - (st.last || 0) < CHECKIN.gapMs) return;
+  if (!(await hasInternet().catch(() => false))) return;
+  const pick = checkinCandidates(now)[0];
+  if (!pick) return;
+  const bot = pick.p;
+  st.last = now; bot.lastCheckIn = now; store.save();
+  try {
+    const reply = await runBotTurn(bot, null, { skipUser: true, nudge: CHECKIN_NOTE, mayStaySilent: true, quiet: true });
+    if (reply && String(reply).trim()) { st.sent++; store.save(); try { app.dock && app.dock.bounce('informational'); } catch (_) {} }
+  } catch (_) {}
+}
+setInterval(() => { tickCheckins().catch(() => {}); }, 10 * 60 * 1000);
+setTimeout(() => { tickCheckins().catch(() => {}); }, 3 * 60 * 1000);
+handle('checkin-now', async (id) => { // Settings → Notifications → "Try it": that bot decides right now whether to text you
+  const bot = store.data.personas.find((p) => p.id === id && !p.group);
+  if (!bot) throw new Error('Choose one of your bots.');
+  bot.lastCheckIn = Date.now(); store.save();
+  const reply = await runBotTurn(bot, null, { skipUser: true, nudge: CHECKIN_NOTE, mayStaySilent: true, quiet: true });
+  return String(reply || '').trim() ? 'sent' : 'silent';
+});
+
 const team = createTeam({ store: { get data() { return store.data; }, save: () => store.save() }, createBot, runBotTurn: (...a) => runBotTurn(...a), runGroupTurn: (g, text, o) => runGroupTurn(g, text, null, o) });
 
 async function sendMessage(personaId, text, attachments) {
@@ -1691,7 +1804,7 @@ handle('send-message', ({ personaId, text, attachments }) => sendMessage(persona
 
 // ---------- Notifications: a bot tells you when it's done ----------
 const botPics = new Map(); // bot id -> picture (sent by the window, which draws the bots)
-function notifyCfg() { const n = (store.data.notify ||= { enabled: true, from: 'all' }); return { enabled: n.enabled !== false, from: Array.isArray(n.from) ? n.from : 'all' }; }
+function notifyCfg() { const n = (store.data.notify ||= { enabled: true, from: 'all' }); return { enabled: n.enabled !== false, from: Array.isArray(n.from) ? n.from : 'all', textFirst: n.textFirst !== false }; }
 function showNotification(bot, chatId, text) {
   const { Notification, nativeImage } = require('electron');
   if (!Notification.isSupported()) return;
@@ -1790,7 +1903,7 @@ function seenMap() {
   return store.data.seen;
 }
 handle('mark-seen', (id) => { seenMap()[String(id)] = Date.now(); store.save(); return true; });
-handle('notify-save', ({ enabled, from }) => { store.data.notify = { enabled: !!enabled, from: Array.isArray(from) ? from.map(String) : 'all' }; store.save(); return publicState(); });
+handle('notify-save', ({ enabled, from, textFirst }) => { store.data.notify = { enabled: !!enabled, from: Array.isArray(from) ? from.map(String) : 'all', textFirst: textFirst !== false }; store.save(); return publicState(); });
 handle('notify-test', (id) => { const bot = store.data.personas.find((p) => p.id === id) || { id: 'x', name: 'Wayzerr' }; showNotification(bot, bot.id, 'This is how a finished task will look.'); return true; });
 handle('bot-pics', (map) => { for (const [id, url] of Object.entries(map || {})) if (/^data:image\/png;base64,/.test(url)) botPics.set(id, url); return true; });
 

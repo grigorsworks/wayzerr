@@ -1971,7 +1971,7 @@ function liveLabel(p, b) {
 // ---------- chat cards ----------
 function cardHtml(p, m, a, delay) {
   if (m.kind === 'choice') {
-    const live = m.status === 'waiting' && busy.has(p.id);
+    const live = m.status === 'waiting' && (busy.has(p.id) || m.open); // open: the reply ended first; the answer comes as a new message
     const picked = m.picked || [];
     const opts = (m.options || []).map((o) => `<button type="button" class="co-opt${picked.includes(o) ? ' on' : ''}" name="pick" value="${esc(o)}"${live ? '' : ' disabled'}>${m.multi ? `<span class="co-box">${icon('check')}</span>` : ''}<span>${esc(o)}</span></button>`).join('');
     if (live) return `<form class="card-msg cm-choice${a}" id="card-${m.id}" data-status="waiting" data-choice="${m.id}" data-multi="${m.multi ? 1 : ''}"${delay} autocomplete="off">
@@ -4080,8 +4080,19 @@ function tabNotify() {
     </div>
     ${some ? `<div class="card simple">${bots.map((p) => `<label class="card-row nt-opt"><span class="nt-av">${charEl(p, 30, 'none')}</span><div class="grow"><div class="nm">${esc(p.name)}</div></div><label class="switch"><input type="checkbox" data-nt-bot="${esc(p.id)}" ${n.from.includes(p.id) ? 'checked' : ''}><span></span></label></label>`).join('')}</div>` : ''}
     <div class="row-flex" style="margin-top:6px"><button class="btn sm" id="nt-test">Send a test notification</button></div>
-    <p class="hint">If nothing shows up, allow notifications for Wayzerr in your computer's System Settings → Notifications.</p>` : ''}`;
+    <p class="hint">If nothing shows up, allow notifications for Wayzerr in your computer's System Settings → Notifications.</p>` : ''}
+    <div class="section-title sm">Texting first</div>
+    <div class="card simple"><div class="card-row"><div class="ic">${icon('phone')}</div><div class="grow"><div class="nm">Bots can text you first</div><div class="ds">Like WhatsApp: a bot you've talked to in the last few days may message you on its own — to ask how something went, remind you, or share news you'd care about. Only when it has something worth saying, at most a few times a day, between 9:00 and 21:00. Scheduled tasks also arrive as a message from the bot.</div></div><label class="switch"><input type="checkbox" id="nt-first" ${n.textFirst !== false ? 'checked' : ''}><span></span></label></div></div>
+    ${n.textFirst !== false && bots.some((p) => !p.group) ? `<div class="row-flex" style="margin-top:6px;gap:8px;align-items:center"><select id="nt-first-bot" class="mini">${bots.filter((p) => !p.group).map((p) => `<option value="${esc(p.id)}" ${p.id === S.activePersonaId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select><button class="btn sm" id="nt-first-try">Let it text me now</button></div>` : ''}`;
   const save = async (patch) => { S = await api.notifySave({ ...n, ...patch }); tabNotify(); };
+  $('#nt-first').onchange = (e) => save({ textFirst: e.target.checked });
+  if ($('#nt-first-try')) $('#nt-first-try').onclick = async () => {
+    const b = $('#nt-first-try'), id = $('#nt-first-bot').value, name = (bots.find((p) => p.id === id) || {}).name || 'The bot';
+    b.disabled = true; b.textContent = 'Thinking…';
+    try { const r = await api.checkinNow(id); toast(r === 'sent' ? `${name} texted you.` : `${name} had nothing worth saying right now, so it stayed quiet.`); }
+    catch (e) { toast(e.message, true); }
+    b.disabled = false; b.textContent = 'Let it text me now';
+  };
   $('#nt-on').onchange = (e) => save({ enabled: e.target.checked });
   $$('[name="nt-from"]').forEach((r) => (r.onchange = () => save({ from: r.value === 'all' ? 'all' : (some ? n.from : bots.map((p) => p.id)) })));
   $$('[data-nt-bot]').forEach((b) => (b.onchange = () => { const set = new Set(n.from); b.checked ? set.add(b.dataset.ntBot) : set.delete(b.dataset.ntBot); save({ from: [...set] }); }));

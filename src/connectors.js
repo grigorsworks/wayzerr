@@ -51,7 +51,7 @@ const BUILTIN = {
       tool('files_read', 'Read a text file inside the shared folder, or in Downloads/Documents/Desktop with subpath like "~/Downloads/notes.txt".', {
         subpath: { type: 'string', description: 'Relative path of the file' },
       }, ['subpath']),
-      tool('files_write', 'Create or overwrite a text file inside the shared folder, or in Downloads/Documents/Desktop with subpath like "~/Downloads/notes.txt".', {
+      tool('files_write', 'Create or overwrite a text file inside the shared Wayzerr Files folder, or in Downloads/Documents/Desktop with subpath like "~/Downloads/notes.txt". This is how you deliver anything you make for the user (web pages, apps, documents, code): save it, then tell them the full path from the reply. You can preview a saved page with browser_open and its full path.', {
         subpath: { type: 'string', description: 'Relative path of the file' },
         content: { type: 'string', description: 'Full text content' },
       }, ['subpath', 'content']),
@@ -193,8 +193,25 @@ async function resolveFile(store, sub, ctx) {
   return safeJoin(f.folder, sub);
 }
 
+// browser_open on a saved file: only inside this bot's Wayzerr Files folder (links resolved first), never anywhere else.
+function localPage(store, url, ctx) {
+  const f = filesFor(store, ctx);
+  const u = String(url || '').trim();
+  if (!f?.folder || !u) return null;
+  let p = null;
+  if (/^file:/i.test(u)) { try { p = require('url').fileURLToPath(u); } catch (_) { throw new Error('That file link is not valid.'); } }
+  else if (path.isAbsolute(homePath(u))) p = homePath(u);
+  else if (!/^[a-z][a-z0-9+.-]*:/i.test(u)) { try { const q = safeJoin(f.folder, u); if (fs.statSync(q).isFile()) p = q; } catch (_) {} } // "countdown.html"
+  if (!p) return null;
+  let real; try { real = realish(path.resolve(p)); } catch (_) { real = path.resolve(p); }
+  let root; try { root = fs.realpathSync(f.folder); } catch (_) { root = path.resolve(f.folder); }
+  if (!isInside(root, real)) throw new Error('Only files inside the Wayzerr Files folder can be opened in the browser. Save it there with files_write first.');
+  if (!fs.existsSync(real) || !fs.statSync(real).isFile()) throw new Error(`There is no file at ${real}. Save it with files_write first.`);
+  return require('url').pathToFileURL(real).href;
+}
 async function runBuiltin(store, toolName, args, ctx) {
   const c = store.data.connectors;
+  if (toolName === 'browser_open') { const local = localPage(store, args?.url, ctx); if (local) return ctx.browser.openLocal(local); }
   if (toolName.startsWith('browser_')) return ctx.browser.run(toolName, args);
   if (toolName.startsWith('computer_')) return ctx.computer.run(toolName, args);
   if (toolName.startsWith('logins_') || toolName.startsWith('cards_')) return ctx.vault.run(toolName, args, ctx.browser, ctx.computer);
@@ -218,7 +235,7 @@ async function runBuiltin(store, toolName, args, ctx) {
       const f = await resolveFile(store, args.subpath, ctx);
       fs.mkdirSync(path.dirname(f), { recursive: true });
       fs.writeFileSync(f, args.content ?? '');
-      return `Saved ${args.subpath}`;
+      return `Saved ${args.subpath} (full path: ${f})`;
     }
     case 'files_run': {
       const cwd = safeJoin(filesFor(store, ctx).folder, '');

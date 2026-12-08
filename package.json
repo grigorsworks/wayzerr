@@ -1,6 +1,6 @@
 {
   "name": "wayzerr-app",
-  "version": "1.3.61",
+  "version": "1.3.62",
   "description": "Wayzerr — AI bots with their own personalities, memory, browser and tools",
   "main": "src/main.js",
   "author": "Wayzerr",
@@ -35,9 +35,9 @@
       "category": "public.app-category.productivity",
       "target": "dir",
       "extendInfo": {
-        "PersonaNotes": "Bots are much smarter at doing things on websites: they think on High by default, have shorter, clearer instructions, and open sites, click and sign in on their own instead of saying they couldn't. | Bots see and click buttons that some sites (like Wallapop) hide inside their page parts, so sign-in and sell buttons work. | Signing up on a site: a bot can now create a strong password, save it in your Passwords and fill it in, without ever seeing it. It can also type usernames and emails into forms; only passwords and card numbers stay blocked.",
+        "PersonaNotes": "Bots can text you first, like WhatsApp: a bot you've talked to lately may message you on its own when it has something worth saying (how something went, a reminder, news you'd care about). Reminders and scheduled tasks now arrive as a message from the bot. Turn it on or off in Settings → Notifications. | Answering a bot's question or a permission prompt late no longer gets lost: the bot waits, and an answer given after it stopped still reaches it. | Bots that make a web page, app or document save it in your Wayzerr Files folder and tell you exactly where it is, try another way when a step fails, and no longer post their internal steps as chat messages.",
         "NSMicrophoneUsageDescription": "Wayzerr uses the microphone when you talk to your bots (speech to text).",
-        "WayzerrNotes": "Bots are much smarter at doing things on websites: they think on High by default, have shorter, clearer instructions, and open sites, click and sign in on their own instead of saying they couldn't. | Bots see and click buttons that some sites (like Wallapop) hide inside their page parts, so sign-in and sell buttons work. | Signing up on a site: a bot can now create a strong password, save it in your Passwords and fill it in, without ever seeing it. It can also type usernames and emails into forms; only passwords and card numbers stay blocked.",
+        "WayzerrNotes": "Bots can text you first, like WhatsApp: a bot you've talked to lately may message you on its own when it has something worth saying (how something went, a reminder, news you'd care about). Reminders and scheduled tasks now arrive as a message from the bot. Turn it on or off in Settings → Notifications. | Answering a bot's question or a permission prompt late no longer gets lost: the bot waits, and an answer given after it stopped still reaches it. | Bots that make a web page, app or document save it in your Wayzerr Files folder and tell you exactly where it is, try another way when a step fails, and no longer post their internal steps as chat messages.",
         "NSAppleEventsUsageDescription": "Wayzerr uses System Events to click and type on your Mac, only when you let a bot control it.",
         "NSDownloadsFolderUsageDescription": "Wayzerr saves pictures you choose to download here. It only looks for an update file here when you press Check for updates and the update server cannot be reached.",
         "NSLocalNetworkUsageDescription": "Wayzerr lets your phone connect to this Mac over your Wi-Fi when you switch on Phone.",
@@ -50,7 +50,7 @@
       "hardenedRuntime": false,
       "gatekeeperAssess": false
     },
-    "buildVersion": "202612022038",
+    "buildVersion": "202612081746",
     "dmg": {
       "artifactName": "Wayzerr.dmg",
       "background": "build/dmg-background.tiff",

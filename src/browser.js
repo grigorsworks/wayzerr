@@ -885,6 +885,12 @@ class BotBrowser {
         throw new Error('Unknown browser tool');
     }
   }
+  // A page a bot saved in the Wayzerr Files folder, to preview it. Only connectors.js calls this, after checking the folder.
+  async openLocal(fileUrl) {
+    if (!/^file:\/\//i.test(fileUrl)) throw new Error('Not a file.');
+    await this.load(fileUrl);
+    return this.readPage();
+  }
   need() {
     if (!this.view || !this.hasPage) throw new Error('No page is open yet. Use browser_open or browser_search first.');
   }
@@ -893,6 +899,8 @@ class BotBrowser {
 function normalizeUrl(u) {
   u = String(u || '').trim();
   if (!u) throw new Error('No URL given.');
+  if (/^data:/i.test(u)) throw new Error("data: links can't be opened. Save the page with files_write, then browser_open its full path (inside the Wayzerr Files folder) to look at it.");
+  if (/^(file|javascript|blob|chrome|about|view-source):/i.test(u) || /^(\/|~\/)/.test(u)) throw new Error('Only web pages (http/https) and files you saved in the Wayzerr Files folder can be opened. Save it there with files_write and open its full path.');
   if (!/^https?:\/\//i.test(u)) {
     if (/^[\w-]+(\.[\w-]+)+(\/|$)/.test(u)) u = 'https://' + u;
     else u = 'https://duckduckgo.com/?q=' + encodeURIComponent(u);
@@ -906,7 +914,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const BROWSER_TOOLS = [
   ['browser_search', 'Search the web in your browser. Returns the results page (titles, snippets, links with ids).', { query: { type: 'string' } }, ['query']],
-  ['browser_open', 'Open a web page (URL) in your browser and return its text and interactive elements.', { url: { type: 'string' } }, ['url']],
+  ['browser_open', 'Open a web page (URL) in your browser and return its text and interactive elements. Also opens a file you saved in the Wayzerr Files folder (give its full path) so you can check a page you made. data: links do not work.', { url: { type: 'string' } }, ['url']],
   ['browser_read_file', 'Read a file as text: a PDF, a Google Doc, Slides or Sheet, or a Google Drive file (also the ones in Google Classroom). It uses your browser\'s sign-ins. url = the file\'s link (from a page, Classroom or an app); no url = the file open in your browser now. find = only the parts about these words; long files come in parts (part: 2, 3…). Use this whenever you find a PDF or document; never ask the user to open, download or paste it.', { url: { type: 'string' }, find: { type: 'string' }, part: { type: 'integer' } }, []],
   ['browser_read', 'Read the page: text + numbered buttons/links/fields. find = only the parts about these words (cheaper). Long pages come in parts (part: 2, 3…).', { find: { type: 'string' }, part: { type: 'integer' } }, []],
   ['browser_click', 'Click by [id] or by the words on it (text: "Insert", "Share"). clicks: 2 = double-click, 3 = triple-click.', { id: { type: 'integer' }, text: { type: 'string' }, clicks: { type: 'integer' }, nth: { type: 'integer', description: 'if the words appear more than once, which one (1 = first)' } }, []],

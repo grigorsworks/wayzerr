@@ -26,7 +26,7 @@ const VAULT_TOOLS = [
   },
   {
     name: 'logins_request',
-    description: 'No saved login fits: show the user a secure sign-in card (they type it, you never see the password; they can save it). Send a short "Can you log me in?" first. Field ids from browser_read.',
+    description: 'No saved login fits: show the user a secure sign-in card (they type it, you never see the password; they can save it). Send a short "Can you log me in?" first. Field ids from browser_read. The user may take several minutes: keep waiting for the result and never cancel or terminate the call.',
     parameters: {
       type: 'object',
       properties: {
